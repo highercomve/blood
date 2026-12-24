@@ -468,12 +468,12 @@ priv fn sn_node_with_wants(d: blood.Def, deps: blood.Sigs, mut types: blood.Type
             let t = resolve_type_with(d, deps, base, mut types, mut ix)?
             let law = match sig_refined_base(deps, types, t, Option.None) {
                 .Some(blood.TyNode.Int { signed: false, bits }) => {
-                    law_clauses(d, deps, rule, .Some(law_word_max(bits)))
+                    law_clauses(d, deps, rule, .Unsigned { max: law_word_max(bits) })
                 }
                 .Some(blood.TyNode.Int { signed: true, bits }) => {
-                    law_signed_clauses(d, deps, rule, bits)
+                    law_clauses(d, deps, rule, .Signed { bits })
                 }
-                _ => law_clauses(d, deps, rule, .None)
+                _ => law_clauses(d, deps, rule, .Opaque)
             }
             blood.SigNode.Refined { origin: sn_origin(origin), base: t, law }
         }

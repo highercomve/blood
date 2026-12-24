@@ -625,12 +625,13 @@ pub fn impl_dense_op(order: Vec<u32>, op: u32) -> Option<u32> {
 
 /// A refined type's law as its signature states it, read once from its `where`
 /// (blood.check.law_clauses), so a change to the law rechecks every user of the type. Each clause
-/// is one operand of the law's top-level `&&`.
+/// is one operand of the law's top-level `&&`. Unsigned spans use ordinary bits; signed spans
+/// use `low ^ (1 << 63)` to order two's-complement values without changing the wire format.
 @derive(bind.Pack)
 pub struct SigLaw { clauses: Vec<SigLawClause> }
 
 /// `InSpan`: the clause is `self` against an integer literal. Unsigned values use their bits;
-/// signed values use the ordered rank from `blood.check.law_signed_clauses`, so the clause holds
+/// signed values use the ordered rank from `blood.check.IntSpan`, so the clause holds
 /// exactly when `lo <= self && self <= hi` in that representation. `Unread`: any other clause
 /// (a call, `||`, `!`, or one that allows nothing), which only `T(x)`'s run-time check decides.
 @derive(bind.Pack, Copy)

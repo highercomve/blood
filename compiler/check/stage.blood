@@ -19,13 +19,15 @@ pub fn stage_default(env: Env, mut s: State, field: blood.DefField, signed: bloo
                 } else {
                     Option<u32>.None
                 }
-                if proved is .Some(value) {
-                    n = value
+                if proved is .Some(proved_val) {
+                    n = proved_val
                 } else if is_field
                     && (scalar_bare(env, e) || e.id != value.id)
                     && refine_base(env, mut s, t, site(e))? is .Some
                 {
-                    fail reject(site(e), blood.Code.TypeMismatch, [
+                    n = range_prove(
+                        env, mut s, n, t, e,
+                    )? ?? fail reject(site(e), blood.Code.TypeMismatch, [
                         blood.DiagArg.Word { text: "the checker cannot prove this literal satisfies the field's refinement" },
                         scalar_arg(s.b.g.types, t), scalar_arg(s.b.g.types, v_ty(s, n)),
                     ])
