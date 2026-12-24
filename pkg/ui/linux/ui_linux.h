@@ -67,10 +67,15 @@ typedef uint16_t blood_f16x2 __attribute__((vector_size(4)));
 #  define UI_LINUX_HAS_TEXT 0
 #endif
 
-// On ELF (Clang or GCC), emit SHT_LLVM_DEPENDENT_LIBRARIES (0x6fff4c04) records only when the
-// matching system headers were present above, so headless links never require desktop -dev libs.
-// Numeric `%0x6fff4c04` is portable across x86_64, aarch64, and 32-bit ARM gas.
-#if defined(__ELF__) && (defined(__clang__) || defined(__GNUC__))
+// On ELF, emit SHT_LLVM_DEPENDENT_LIBRARIES (0x6fff4c04) records only when the matching system
+// headers were present above, so headless links never require desktop -dev libs.
+// Clang emits .deplibs via `#pragma comment(lib, ...)` without inline assembly so external
+// packages stay compatible with `-fno-gnu-inline-asm`; GCC uses portable numeric `%0x6fff4c04`.
+#if defined(__ELF__) && defined(__clang__)
+#  define UI_LINUX_DEP_LIB_PRAGMA(x) _Pragma(#x)
+#  define UI_LINUX_DEP_LIB(name) \
+     UI_LINUX_DEP_LIB_PRAGMA(comment(lib, name)) extern int ui_linux_deplib_unused(void)
+#elif defined(__ELF__) && defined(__GNUC__)
 #  define UI_LINUX_DEP_LIB(lib) \
      __asm__(".section .deplibs,\"MS\",%0x6fff4c04,1\n.asciz \"" lib "\"\n.previous")
 #else
