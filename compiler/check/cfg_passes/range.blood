@@ -63,19 +63,55 @@ priv enum RangeEvalPhase {
     Read { src: blood.cfg.TempId },
 }
 
+/// Result of querying a block's facts without pushing a new frame onto the iterative work stack.
+priv enum RangeBlockNow {
+    Ready { facts: Vec<Fact>, hit_active: bool },
+    Need,
+}
+
+/// Completed block result whose facts depended on an active cycle cutoff, delivered once to its
+/// immediate parent frame without caching partial results in `memo.blocks`.
+priv struct RangeBlockDone {
+    priv index: u64
+    priv facts: Vec<Fact>
+}
+
 /// One suspended frame on `cfg_range_eval`'s explicit DFS stack: predecessor-block fact gathering,
 /// branch-condition narrowing, or temp-definition evaluation.
 priv enum RangeFrame {
-    Block { bb: blood.cfg.BlockId, pi: u64, incoming: Option<Vec<Fact>> },
-    Cond { temp: blood.cfg.TempId, truth: CondTruth, facts: Vec<Fact>, depth: u32 },
+    Block {
+        bb: blood.cfg.BlockId,
+        pi: u64,
+        incoming: Option<Vec<Fact>>,
+        preds: Option<Vec<blood.cfg.BlockId>>,
+        hit_active: bool,
+    },
+    Cond {
+        temp: blood.cfg.TempId,
+        truth: CondTruth,
+        facts: Vec<Fact>,
+        depth: u32,
+        hit_active: bool,
+    },
     Eval { temp: blood.cfg.TempId, whole: IntSpan, phase: RangeEvalPhase },
 }
 
-priv fn cfg_range_block_now(g: blood.cfg.Cfg, memo: CfgRangeMemo, bb: blood.cfg.BlockId) -> Option<Vec<Fact>> {
+priv fn cfg_range_block_now(
+    g: blood.cfg.Cfg,
+    memo: CfgRangeMemo,
+    mut done: Option<RangeBlockDone>,
+    bb: blood.cfg.BlockId,
+) -> RangeBlockNow {
     let i = blood.Ordinal.index(bb)
-    if memo.blocks[i] is .Some(value) { return .Some(value.clone()) }
-    if bb == g.entry || memo.active_blocks[i] || g.blocks.rows[i].loop_head is .Some(_) { return .Some(memo.seed.clone()) }
-    .None
+    if done is .Some(d) && d.index == i {
+        if std.mem.take(mut done) is .Some(taken) {
+            return .Ready { facts: taken.facts, hit_active: true }
+        }
+    }
+    if memo.blocks[i] is .Some(value) { return .Ready { facts: value.clone(), hit_active: false } }
+    if bb == g.entry { return .Ready { facts: memo.seed.clone(), hit_active: false } }
+    if memo.active_blocks[i] { return .Ready { facts: memo.seed.clone(), hit_active: true } }
+    .Need
 }
 
 priv fn cfg_range_temp_now(env: Env, g: blood.cfg.Cfg, memo: CfgRangeMemo, temp: blood.cfg.TempId) -> RangeNow fails { blood.Unsupported } {
@@ -157,9 +193,59 @@ priv fn cfg_range_join_facts(a: Vec<Fact>, b: Vec<Fact>) -> Vec<Fact> {
     out
 }
 
-priv fn cfg_range_push_block(mut memo: CfgRangeMemo, mut stack: Vec<RangeFrame>, bb: blood.cfg.BlockId) {
-    memo.active_blocks[blood.Ordinal.index(bb)] = true
-    stack.push(.Block { bb, pi: 0, incoming: .None })
+/// Predecessors of loop header `head` reachable from `g.entry` or a snapshot's synthetic
+/// side-edge root (`bi >= ix.side_roots_from`) without crossing `head`. Unwired back-edge blocks
+/// such as `for_count_turn`'s `cont` have `bi < side_roots_from` and are excluded.
+priv fn cfg_loop_entry_preds(
+    g: blood.cfg.Cfg,
+    ix: CfgPassIndex,
+    head: blood.cfg.BlockId,
+) -> Vec<blood.cfg.BlockId> {
+    let hi = blood.Ordinal.index(head)
+    let n = g.blocks.rows.len()
+    if hi >= n || ix.predecessors[hi].len() == 0 { return [] }
+    let entry = blood.Ordinal.index(g.entry)
+    let seen = Vec.filled(n, false)
+    let pending: Vec<u64> = []
+    for bi in 0..n {
+        if bi != hi && (bi == entry || bi >= ix.side_roots_from) {
+            seen[bi] = true
+            pending.push(bi)
+        }
+    }
+    while pending.len() != 0 {
+        let bi = pending.pop() ?? break
+        for to in blood.cfg.term_targets(g.blocks.rows[bi].term) {
+            let ti = blood.Ordinal.index(to)
+            if ti < n && ti != hi && !seen[ti] {
+                seen[ti] = true
+                pending.push(ti)
+            }
+        }
+    }
+    let out: Vec<blood.cfg.BlockId> = []
+    for from in ix.predecessors[hi] {
+        let fi = blood.Ordinal.index(from)
+        if fi < n && seen[fi] { out.push(from) }
+    }
+    out
+}
+
+priv fn cfg_range_push_block(
+    g: blood.cfg.Cfg,
+    ix: CfgPassIndex,
+    mut memo: CfgRangeMemo,
+    mut stack: Vec<RangeFrame>,
+    bb: blood.cfg.BlockId,
+) {
+    let i = blood.Ordinal.index(bb)
+    memo.active_blocks[i] = true
+    let preds: Option<Vec<blood.cfg.BlockId>> = if g.blocks.rows[i].loop_head is .Some(_) {
+        .Some(cfg_loop_entry_preds(g, ix, bb))
+    } else {
+        .None
+    }
+    stack.push(.Block { bb, pi: 0, incoming: .None, preds: move preds, hit_active: false })
 }
 
 priv fn cfg_range_push_eval(mut memo: CfgRangeMemo, mut stack: Vec<RangeFrame>, temp: blood.cfg.TempId, whole: IntSpan) {
@@ -206,22 +292,65 @@ priv fn cfg_range_merge_facts(move incoming: Option<Vec<Fact>>, move next: Vec<F
     }
 }
 
-priv fn cfg_range_step_block(g: blood.cfg.Cfg, ix: CfgPassIndex, bb: blood.cfg.BlockId, pi: u64, move incoming: Option<Vec<Fact>>, mut memo: CfgRangeMemo, mut stack: Vec<RangeFrame>) {
+priv fn cfg_range_step_block(
+    g: blood.cfg.Cfg,
+    ix: CfgPassIndex,
+    bb: blood.cfg.BlockId,
+    pi: u64,
+    move incoming: Option<Vec<Fact>>,
+    move preds: Option<Vec<blood.cfg.BlockId>>,
+    hit_active: bool,
+    mut memo: CfgRangeMemo,
+    mut done: Option<RangeBlockDone>,
+    mut stack: Vec<RangeFrame>,
+) {
     let i = blood.Ordinal.index(bb)
-    let preds = ix.predecessors[i]
     let cur_pi = pi
     let cur_in = incoming
-    while cur_pi < preds.len() {
-        let from = preds[cur_pi]
-        let .Some(next) = cfg_range_block_now(g, memo, from) else {
-            stack.push(.Block { bb, pi: cur_pi, incoming: move cur_in })
-            cfg_range_push_block(mut memo, mut stack, from)
-            return
+    let cur_preds = preds
+    let cur_hit = hit_active
+    let pred_len = match cur_preds {
+        .Some(v) => v.len()
+        .None => ix.predecessors[i].len()
+    }
+    while cur_pi < pred_len {
+        let from = match cur_preds {
+            .Some(v) => v[cur_pi]
+            .None => ix.predecessors[i][cur_pi]
         }
+        let block_now = cfg_range_block_now(g, memo, mut done, from)
+        let (next, child_hit): (Vec<Fact>, bool) = match move block_now {
+            .Ready { facts, hit_active: ch } => (facts, ch)
+            .Need => {
+                stack.push(.Block {
+                    bb,
+                    pi: cur_pi,
+                    incoming: move cur_in,
+                    preds: move cur_preds,
+                    hit_active: cur_hit,
+                })
+                cfg_range_push_block(g, ix, mut memo, mut stack, from)
+                return
+            }
+        }
+        cur_hit = cur_hit || child_hit
         match g.blocks.rows[blood.Ordinal.index(from)].term {
             .Branch { cond, yes, no } if yes != no => {
-                stack.push(.Block { bb, pi: cur_pi, incoming: move cur_in })
-                stack.push(.Cond { temp: cond, truth: if yes == bb { .True } else { .False }, facts: move next, depth: 0 })
+                let truth: CondTruth = if yes == bb { .True } else { .False }
+                stack.push(.Block {
+                    bb,
+                    pi: cur_pi,
+                    incoming: move cur_in,
+                    preds: move cur_preds,
+                    hit_active: cur_hit,
+                })
+                stack.push(.Cond {
+                    temp: cond,
+                    truth,
+                    facts: move next,
+                    depth: 0,
+                    hit_active: false,
+                })
                 return
             }
             _ => ()
@@ -229,7 +358,12 @@ priv fn cfg_range_step_block(g: blood.cfg.Cfg, ix: CfgPassIndex, bb: blood.cfg.B
         cur_in = .Some(cfg_range_merge_facts(move cur_in, move next))
         cur_pi += 1
     }
-    memo.blocks[i] = .Some(move cur_in ?? memo.seed.clone())
+    let result = move cur_in ?? memo.seed.clone()
+    if cur_hit {
+        done = .Some(RangeBlockDone { index: i, facts: move result })
+    } else {
+        memo.blocks[i] = .Some(move result)
+    }
     memo.active_blocks[i] = false
 }
 
@@ -237,11 +371,24 @@ priv fn cfg_range_step_block(g: blood.cfg.Cfg, ix: CfgPassIndex, bb: blood.cfg.B
 /// short-circuit predecessor block or comparison operand has not been evaluated yet.
 /// In the `Binary` arm, if the first comparison appends to `cur_facts`, both operands are already
 /// ready, so the flipped comparison cannot suspend after mutating `cur_facts`.
-priv fn cfg_range_step_cond(env: Env, g: blood.cfg.Cfg, ix: CfgPassIndex, temp: blood.cfg.TempId, truth: CondTruth, move facts: Vec<Fact>, depth: u32, mut memo: CfgRangeMemo, mut stack: Vec<RangeFrame>) fails { blood.Unsupported } {
+priv fn cfg_range_step_cond(
+    env: Env,
+    g: blood.cfg.Cfg,
+    ix: CfgPassIndex,
+    temp: blood.cfg.TempId,
+    truth: CondTruth,
+    move facts: Vec<Fact>,
+    depth: u32,
+    hit_active: bool,
+    mut memo: CfgRangeMemo,
+    mut done: Option<RangeBlockDone>,
+    mut stack: Vec<RangeFrame>,
+) fails { blood.Unsupported } {
     let cur_temp = temp
     let cur_truth = truth
     let cur_facts = facts
     let cur_depth = depth
+    let cur_hit = hit_active
     let done_facts: Vec<Fact> = loop {
         if cur_depth > 32 { break cur_facts }
         let inputs = cfg_range_inputs(g, ix, cur_temp)
@@ -256,11 +403,22 @@ priv fn cfg_range_step_cond(env: Env, g: blood.cfg.Cfg, ix: CfgPassIndex, temp: 
                 }
             }
             if short is .Some((other_bb, other_temp)) {
-                let .Some(path) = cfg_range_block_now(g, memo, other_bb) else {
-                    stack.push(.Cond { temp: cur_temp, truth: cur_truth, facts: move cur_facts, depth: cur_depth })
-                    cfg_range_push_block(mut memo, mut stack, other_bb)
-                    return
+                let short_now = cfg_range_block_now(g, memo, mut done, other_bb)
+                let (path, child_hit): (Vec<Fact>, bool) = match move short_now {
+                    .Ready { facts: pf, hit_active: ch } => (pf, ch)
+                    .Need => {
+                        stack.push(.Cond {
+                            temp: cur_temp,
+                            truth: cur_truth,
+                            facts: move cur_facts,
+                            depth: cur_depth,
+                            hit_active: cur_hit,
+                        })
+                        cfg_range_push_block(g, ix, mut memo, mut stack, other_bb)
+                        return
+                    }
                 }
+                cur_hit = cur_hit || child_hit
                 path.append_copy(cur_facts)
                 cur_temp = other_temp
                 cur_facts = move path
@@ -290,7 +448,13 @@ priv fn cfg_range_step_cond(env: Env, g: blood.cfg.Cfg, ix: CfgPassIndex, temp: 
                         }
                     }
                     if need is .Some((nt, nw)) {
-                        stack.push(.Cond { temp: cur_temp, truth: cur_truth, facts: move cur_facts, depth: cur_depth })
+                        stack.push(.Cond {
+                            temp: cur_temp,
+                            truth: cur_truth,
+                            facts: move cur_facts,
+                            depth: cur_depth,
+                            hit_active: cur_hit,
+                        })
                         cfg_range_push_eval(mut memo, mut stack, nt, nw)
                         return
                     }
@@ -301,15 +465,32 @@ priv fn cfg_range_step_cond(env: Env, g: blood.cfg.Cfg, ix: CfgPassIndex, temp: 
         }
     }
     let parent = stack.pop() ?? fail emit_malformed()
-    let .Block { bb, pi, incoming } = move parent else { fail emit_malformed() }
-    stack.push(.Block { bb, pi: pi + 1, incoming: .Some(cfg_range_merge_facts(move incoming, move done_facts)) })
+    let .Block { bb, pi, incoming, preds, hit_active: ph } = move parent else {
+        fail emit_malformed()
+    }
+    stack.push(.Block {
+        bb,
+        pi: pi + 1,
+        incoming: .Some(cfg_range_merge_facts(move incoming, move done_facts)),
+        preds: move preds,
+        hit_active: ph || cur_hit,
+    })
 }
 
-priv fn cfg_range_step_eval_start(env: Env, g: blood.cfg.Cfg, ix: CfgPassIndex, temp: blood.cfg.TempId, whole: IntSpan, mut memo: CfgRangeMemo, mut stack: Vec<RangeFrame>) fails { blood.Unsupported } {
+priv fn cfg_range_step_eval_start(
+    env: Env,
+    g: blood.cfg.Cfg,
+    ix: CfgPassIndex,
+    temp: blood.cfg.TempId,
+    whole: IntSpan,
+    mut memo: CfgRangeMemo,
+    mut done: Option<RangeBlockDone>,
+    mut stack: Vec<RangeFrame>,
+) fails { blood.Unsupported } {
     let i = blood.Ordinal.index(temp)
-    let .Some(facts) = cfg_range_block_now(g, memo, ix.temp_blocks[i]) else {
+    let .Ready { facts, .. } = cfg_range_block_now(g, memo, mut done, ix.temp_blocks[i]) else {
         stack.push(.Eval { temp, whole, phase: .Start })
-        cfg_range_push_block(mut memo, mut stack, ix.temp_blocks[i])
+        cfg_range_push_block(g, ix, mut memo, mut stack, ix.temp_blocks[i])
         return
     }
     let inputs = cfg_range_inputs(g, ix, temp)
@@ -367,9 +548,19 @@ priv fn cfg_range_step_eval_start(env: Env, g: blood.cfg.Cfg, ix: CfgPassIndex, 
     }
 }
 
-priv fn cfg_range_step_eval(env: Env, g: blood.cfg.Cfg, ix: CfgPassIndex, temp: blood.cfg.TempId, whole: IntSpan, move phase: RangeEvalPhase, mut memo: CfgRangeMemo, mut stack: Vec<RangeFrame>) fails { blood.Unsupported } {
+priv fn cfg_range_step_eval(
+    env: Env,
+    g: blood.cfg.Cfg,
+    ix: CfgPassIndex,
+    temp: blood.cfg.TempId,
+    whole: IntSpan,
+    move phase: RangeEvalPhase,
+    mut memo: CfgRangeMemo,
+    mut done: Option<RangeBlockDone>,
+    mut stack: Vec<RangeFrame>,
+) fails { blood.Unsupported } {
     match move phase {
-        .Start => cfg_range_step_eval_start(env, g, ix, temp, whole, mut memo, mut stack)?
+        .Start => cfg_range_step_eval_start(env, g, ix, temp, whole, mut memo, mut done, mut stack)?
         .Join { inputs, ii, joined } => {
             let cur_ii = ii
             let cur_joined = joined
@@ -382,9 +573,9 @@ priv fn cfg_range_step_eval(env: Env, g: blood.cfg.Cfg, ix: CfgPassIndex, temp: 
                     // keeping traversal of remaining inputs intact.
                     cur_joined = .Unknown
                 }
-                let .Some(path) = cfg_range_block_now(g, memo, pbb) else {
+                let .Ready { facts: path, .. } = cfg_range_block_now(g, memo, mut done, pbb) else {
                     stack.push(.Eval { temp, whole, phase: .Join { inputs: move inputs, ii: cur_ii, joined: cur_joined } })
-                    cfg_range_push_block(mut memo, mut stack, pbb)
+                    cfg_range_push_block(g, ix, mut memo, mut stack, pbb)
                     return
                 }
                 match cfg_range_arg_now(env, g, ix, memo, .Temp { temp: ptemp }, path)? {
@@ -445,15 +636,52 @@ priv fn cfg_range_eval(env: Env, g: blood.cfg.Cfg, ix: CfgPassIndex, temp: blood
         .Need { whole, .. } => whole
     }
     let stack = Vec.new<RangeFrame>()
+    let done: Option<RangeBlockDone> = .None
     cfg_range_push_eval(mut memo, mut stack, temp, whole)
     loop {
         let frame = stack.pop() ?? break
         let active = cfg_range_frame_active(frame)
         try {
             match move frame {
-                .Block { bb, pi, incoming } => cfg_range_step_block(g, ix, bb, pi, move incoming, mut memo, mut stack)
-                .Cond { temp: ct, truth, facts, depth } => cfg_range_step_cond(env, g, ix, ct, truth, move facts, depth, mut memo, mut stack)?
-                .Eval { temp: et, whole: ew, phase } => cfg_range_step_eval(env, g, ix, et, ew, move phase, mut memo, mut stack)?
+                .Block { bb, pi, incoming, preds, hit_active } =>
+                    cfg_range_step_block(
+                        g,
+                        ix,
+                        bb,
+                        pi,
+                        move incoming,
+                        move preds,
+                        hit_active,
+                        mut memo,
+                        mut done,
+                        mut stack,
+                    )
+                .Cond { temp: ct, truth, facts, depth, hit_active } =>
+                    cfg_range_step_cond(
+                        env,
+                        g,
+                        ix,
+                        ct,
+                        truth,
+                        move facts,
+                        depth,
+                        hit_active,
+                        mut memo,
+                        mut done,
+                        mut stack,
+                    )?
+                .Eval { temp: et, whole: ew, phase } =>
+                    cfg_range_step_eval(
+                        env,
+                        g,
+                        ix,
+                        et,
+                        ew,
+                        move phase,
+                        mut memo,
+                        mut done,
+                        mut stack,
+                    )?
             }
         } catch {
             blood.Unsupported { feature, site, rule } => {
@@ -516,9 +744,16 @@ priv fn CfgBuilder.snapshot(b: CfgBuilder) -> blood.cfg.Cfg {
     blood.Column.reserve(mut snapshot.blocks, b.blocks.len())
     for i in 0..b.blocks.len() {
         let block = b.blocks[i].clone()
-        if block.term is blood.cfg.Term.Open && b.open_cont(i) is .Some(cont) {
-            block.term = blood.cfg.Term.Goto { to: cont }
-            block.edge_args = snapshot_top_args(mut snapshot, b.blocks[blood.Ordinal.index(cont)].params)
+        if block.term is .Open {
+            let cont: Option<blood.cfg.BlockId> = match b.open_cont(i) {
+                .Some(to) => .Some(to)
+                .None => b.open_dispatch(i)
+            }
+            if cont is .Some(to) {
+                block.term = .Goto { to }
+                let params = b.blocks[blood.Ordinal.index(to)].params
+                block.edge_args = snapshot_top_args(mut snapshot, params)
+            }
         }
         blood.Column.append(mut snapshot.blocks, block)
     }
@@ -557,7 +792,7 @@ pub struct RefineSnapshot {
 pub fn state_refine_range(mut s: State, env: Env, temp: blood.cfg.TempId, expected: blood.TyId, at: blood.Site) -> bool fails { blood.Rejected, blood.Unsupported } {
     let key = RefineKey { epoch: s.b.epoch, patches: s.elab.patches.len(), types: s.b.g.types.nodes.len(), cur: s.cur }
     if !(s.refine_cache is .Some(cached) && cached.key == key) {
-        s.refine_cache = .Some(refine_snapshot(s, env, key))
+        s.refine_cache = .Some(refine_snapshot(mut s, env, key))
     }
     let .Some(cache) = std.mem.take(mut s.refine_cache) else { fail missing(at, .Malformed) }
     let res = try {
@@ -574,9 +809,10 @@ pub fn state_refine_range(mut s: State, env: Env, temp: blood.cfg.TempId, expect
 }
 
 /// Include settled dot-call receiver writes, mut call arguments and closure mutations in open bodies.
-priv fn refine_snapshot(s: State, env: Env, key: RefineKey) -> RefineSnapshot {
+priv fn refine_snapshot(mut s: State, env: Env, key: RefineKey) -> RefineSnapshot {
+    let side_from = s.b.blocks.len()
     let snapshot = s.b.snapshot()
-    let ix = cfg_pass_index_with_source(snapshot, env.d, SourceDotMode.Live, s.elab.patches, false)
+    let ix = cfg_pass_index_live(snapshot, env, mut s, side_from)
     for j in 0..s.bodies.len() {
         if j == s.cur.to_u64() { continue }
         let ob_meta = s.bodies[j]

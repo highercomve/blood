@@ -9,10 +9,35 @@ pub struct CfgPassIndex {
     predecessors: Vec<Vec<blood.cfg.BlockId>>
     fills: Vec<Vec<blood.cfg.OpId>>
     written_locals: Set<blood.LocalId>
+    priv side_roots_from: u64
 }
 
-/// Future writes are known before an open graph has emitted their operations.
-pub struct CfgSourceWrites { params: Set<u32>, names: Set<str>, unknown: bool }
+/// Future writes known before an open graph has emitted their operations.
+/// - `params`: raw written parameter indices (params never collide across sibling scopes).
+/// - `names`: all raw written local names (fallback when an unslotted read lacks a slot).
+/// - `slots`: lexical presentation slots resolved via `blood.scoped_pres_locals` so sibling
+///   scopes reusing De Bruijn names (`vN`) stay isolated.
+/// - `unscoped_names`: subset of `names` whose write node was missed by `scoped_pres_locals`
+///   (cut walk or synthetic AST); conservatively poisons every matching read, including slotted
+///   locals.
+pub struct CfgSourceWrites {
+    pub params: Set<u32> = Set.new()
+    pub names: Set<str> = Set.new()
+    pub unknown: bool = false
+    priv slots: Set<u32> = Set.new()
+    priv unscoped_names: Set<str> = Set.new()
+}
+
+/// Which write sets `cfg_source_reads_written` checks against a read's AST subtree.
+@derive(Copy)
+priv enum WriteMatchScope { AnyWrite, UnscopedOnly }
+
+priv struct CfgCollectedWrites {
+    priv out: CfgSourceWrites = CfgSourceWrites {}
+    priv roots: Vec<u32> = []
+    priv loop_inits: Vec<(u32, u64, str)> = []
+    priv unsettled: Vec<u32> = []
+}
 
 /// Select the owning method from graph origins, then include its not-yet-emitted expressions.
 priv fn cfg_source_scope(d: blood.Def, g: blood.cfg.Cfg) -> Set<u32> {
@@ -86,56 +111,236 @@ priv fn cfg_place_root(exprs: Vec<std.meta.ExprNode>, start: std.meta.Expr) -> O
 
 /// Record the local or parameter a write through `start` reaches. A path with no root may reach any
 /// local; a root that is neither counts as unknown only when `unknown_on_other`.
-priv fn cfg_record_write_root(exprs: Vec<std.meta.ExprNode>, start: std.meta.Expr, mut out: CfgSourceWrites, unknown_on_other: bool) {
+priv fn cfg_record_write_root(
+    exprs: Vec<std.meta.ExprNode>,
+    start: std.meta.Expr,
+    mut out: CfgSourceWrites,
+    mut roots: Vec<u32>,
+    unknown_on_other: bool,
+) {
     match cfg_place_root(exprs, start) {
-        Option.None => out.unknown = true
-        Option.Some(root) => match exprs[root.id] {
-            std.meta.ExprNode.Local { name } => { let _ = out.names.insert(name.clone()) }
-            std.meta.ExprNode.Param { index } => { let _ = out.params.insert(index) }
+        .None => out.unknown = true
+        .Some(root) => match exprs[root.id] {
+            .Local { name } => {
+                let _ = out.names.insert(name.clone())
+                roots.push(root.id.to_u32())
+            }
+            .Param { index } => { let _ = out.params.insert(index) }
             _ => if unknown_on_other { out.unknown = true }
         }
     }
 }
 
-priv fn cfg_source_writes(d: blood.Def, selected: Set<u32>, dot_mode: SourceDotMode, patches: Vec<SealPatch>) -> CfgSourceWrites {
-    let out = CfgSourceWrites { params: [], names: [], unknown: false }
+priv fn cfg_source_writes(
+    d: blood.Def,
+    selected: Set<u32>,
+    dot_mode: SourceDotMode,
+    patches: Vec<SealPatch>,
+) -> CfgCollectedWrites {
+    let collected = CfgCollectedWrites {}
     for i in selected.items_view() {
         let e = d.exprs[i.to_u64()]
-        if e is std.meta.ExprNode.TailLoop { inits } {
-            for init in inits { let _ = out.names.insert(init.name.clone()) }
+        if e is .TailLoop { inits } {
+            for k in 0..inits.len() {
+                let name = inits[k].name.clone()
+                let _ = collected.out.names.insert(name.clone())
+                collected.loop_inits.push((i, k, move name))
+            }
         }
         let places: Vec<std.meta.Expr> = match e {
-            std.meta.ExprNode.Assign { place } => [place]
-            std.meta.ExprNode.Call { callee, has_member, args, .. } => {
-                let inout = [a.value for a in args if a.convention is std.meta.Convention.Inout]
-                if dot_mode is SourceDotMode.Live && !has_member && args.len() != 0 && callee.id < d.refs.len() && d.refs[callee.id] is blood.DefRef.Open {
+            .Assign { place } => [place]
+            .Call { callee, has_member, args, .. } => {
+                let inout = [a.value for a in args if a.convention is .Inout]
+                if dot_mode is .Live && !has_member && args.len() != 0
+                    && callee.id < d.refs.len() && d.refs[callee.id] is .Open
+                {
                     match cfg_dot_patch_status(patches, i) {
                         2u8 => inout.push(args[0].value)
-                        0u8 => cfg_record_write_root(d.exprs, args[0].value, mut out, false)
+                        0u8 => collected.unsettled.push(i)
                         _ => ()
                     }
                 }
                 inout
             }
-            std.meta.ExprNode.CallClosure { args } =>
-                [a.value for a in args if a.convention is std.meta.Convention.Inout]
+            .CallClosure { args } => [a.value for a in args if a.convention is .Inout]
             _ => []
         }
-        for place in places { cfg_record_write_root(d.exprs, place, mut out, true) }
+        for place in places {
+            cfg_record_write_root(d.exprs, place, mut collected.out, mut collected.roots, true)
+        }
     }
-    out
+    collected
+}
+
+/// Receiver expression of an unsettled `DefRef.Open` dot call when its place root is a `Local` or
+/// `Param`. Cyclic or out-of-bounds receiver paths set `out.unknown = true`; other roots return
+/// `None`.
+priv fn cfg_unsettled_dot_receiver(
+    exprs: Vec<std.meta.ExprNode>,
+    expr: u32,
+    mut out: CfgSourceWrites,
+) -> Option<std.meta.Expr> {
+    if exprs[expr.to_u64()] is .Call { args, .. } && args.len() != 0 {
+        match cfg_place_root(exprs, args[0].value) {
+            .None => {
+                out.unknown = true
+                .None
+            }
+            .Some(root) if exprs[root.id] is (.Local { .. } | .Param { .. }) => .Some(args[0].value)
+            _ => .None
+        }
+    } else {
+        .None
+    }
+}
+
+/// Whether an unsettled `DefRef.Open` dot call at `expr` can mutate its receiver.
+/// Built-in `blood.builtin_copy_member` (`copy`/`clone`) never mutate. Otherwise every candidate
+/// in `env.open.dots` matching the member must resolve to a `Fn` or `Trait` whose receiver is
+/// neither `mut` nor an element-writing intrinsic at argument 0; missing signatures, unknown
+/// intrinsics, and absent members (other than `blood.builtin_self_member`) stay true.
+/// Populates `s.index.rows` lazily via `dot_sig_row` only when a matching candidate is inspected.
+priv fn cfg_open_dot_may_write(
+    env: Env,
+    mut s: State,
+    expr: u32,
+    mut memo: Map<str, bool>,
+) -> bool {
+    let .Some(member) = open_dot(env.open, expr) else { return true }
+    if blood.builtin_copy_member(member) { return false }
+    if memo.get_cloned(member) is .Some(cached) { return cached }
+    let matched = false
+    let may_write = for cand in env.open.dots {
+        if cand.member != member { continue }
+        matched = true
+        let .Some(row) = dot_sig_row(env, mut s, cand.target) else { break true }
+        let sig = env.sigs.sig_view(row)
+        let bad = match sig.node {
+            .Fn { intrinsic, .. } => {
+                let elem_write = match intrinsic {
+                    .Some(op) => match blood.intrinsics.row_of(op) {
+                        .Some(spec) => blood.intrinsics.writes_elements_at(spec, 0)
+                        .None => true
+                    }
+                    .None => false
+                }
+                dot_receiver_is_mut(sig.node, member) || elem_write
+            }
+            .Trait { .. } => dot_receiver_is_mut(sig.node, member)
+            _ => true
+        }
+        if bad { break true }
+    } else { false }
+    let result = if !matched { !blood.builtin_self_member(member) } else { may_write }
+    memo.insert(move member, result)
+    result
+}
+
+priv fn cfg_finalize_source_writes(
+    d: blood.Def,
+    move collected: CfgCollectedWrites,
+) -> (CfgSourceWrites, Option<blood.PresLocalTable>) {
+    let CfgCollectedWrites { out, roots, loop_inits, .. } = move collected
+    if out.unknown || out.names.len() == 0 {
+        return (move out, .None)
+    }
+    let steps = (d.exprs.len() + d.pats.len()) * 16u64 + 16384u64
+    let scoped = blood.scoped_pres_locals(d, 512u64, steps)
+    for rid in roots {
+        let e = rid.to_u64()
+        let resolved: Option<u32> = match scoped {
+            .Some(tbl) => tbl.expr_at(e)
+            .None => .None
+        }
+        match resolved {
+            .Some(slot) => { let _ = out.slots.insert(slot) }
+            .None => if d.exprs[e] is .Local { name } {
+                let _ = out.unscoped_names.insert(name.clone())
+            }
+        }
+    }
+    for item in loop_inits {
+        let resolved: Option<u32> = match scoped {
+            .Some(tbl) => tbl.binder_at(item.0.to_u64(), item.1)
+            .None => .None
+        }
+        match resolved {
+            .Some(slot) => { let _ = out.slots.insert(slot) }
+            .None => { let _ = out.unscoped_names.insert(item.2.clone()) }
+        }
+    }
+    (move out, move scoped)
 }
 
 pub fn cfg_pass_index(g: blood.cfg.Cfg, source: Option<blood.Def>) -> CfgPassIndex {
     match source {
-        .Some(d) => cfg_pass_index_with_source(g, d, SourceDotMode.Live, [], false)
-        .None => cfg_pass_index_core(g, [], CfgSourceWrites { params: [], names: [], unknown: false }, false)
+        .Some(d) => cfg_pass_index_with_source(g, d, .Live, [], false)
+        .None => cfg_pass_index_core(g, [], CfgSourceWrites {}, .None, false, g.blocks.rows.len())
     }
 }
 
-priv fn cfg_pass_index_with_source(g: blood.cfg.Cfg, d: blood.Def, dot_mode: SourceDotMode, patches: Vec<SealPatch>, counted_law: bool) -> CfgPassIndex {
-    let writes = cfg_source_writes(d, cfg_source_scope(d, g), dot_mode, patches)
-    cfg_pass_index_core(g, d.exprs, writes, counted_law)
+priv fn cfg_pass_index_with_source(
+    g: blood.cfg.Cfg,
+    d: blood.Def,
+    dot_mode: SourceDotMode,
+    patches: Vec<SealPatch>,
+    counted_law: bool,
+) -> CfgPassIndex {
+    cfg_pass_index_with_roots(g, d, dot_mode, patches, counted_law, g.blocks.rows.len())
+}
+
+priv fn cfg_pass_index_with_roots(
+    g: blood.cfg.Cfg,
+    d: blood.Def,
+    dot_mode: SourceDotMode,
+    patches: Vec<SealPatch>,
+    counted_law: bool,
+    side_roots_from: u64,
+) -> CfgPassIndex {
+    let collected = cfg_source_writes(d, cfg_source_scope(d, g), dot_mode, patches)
+    if collected.unsettled.len() != 0 && !collected.out.unknown {
+        let unsettled = std.mem.take(mut collected.unsettled)
+        for expr in unsettled {
+            if cfg_unsettled_dot_receiver(d.exprs, expr, mut collected.out) is .Some(recv) {
+                cfg_record_write_root(d.exprs, recv, mut collected.out, mut collected.roots, false)
+            }
+        }
+    }
+    let (writes, scoped) = cfg_finalize_source_writes(d, move collected)
+    cfg_pass_index_core(g, d.exprs, writes, scoped, counted_law, side_roots_from)
+}
+
+/// Live-builder index used by `refine_snapshot`: skips unsettled `DefRef.Open` dot calls whose
+/// member is a `blood.builtin_copy_member` (`copy`/`clone`), whose receiver root is neither a
+/// `Local` nor a `Param` (cyclic/OOB paths still set `unknown`), or whose every matching candidate
+/// in `env.open.dots` is read-only and does not write elements (unmatched members stay written
+/// unless `blood.builtin_self_member`).
+priv fn cfg_pass_index_live(
+    g: blood.cfg.Cfg,
+    env: Env,
+    mut s: State,
+    side_roots_from: u64,
+) -> CfgPassIndex {
+    let collected = cfg_source_writes(env.d, cfg_source_scope(env.d, g), .Live, s.elab.patches)
+    if collected.unsettled.len() != 0 && !collected.out.unknown {
+        let memo: Map<str, bool> = Map.new()
+        let unsettled = std.mem.take(mut collected.unsettled)
+        for expr in unsettled {
+            if cfg_unsettled_dot_receiver(env.d.exprs, expr, mut collected.out) is .Some(recv)
+                && cfg_open_dot_may_write(env, mut s, expr, mut memo)
+            {
+                cfg_record_write_root(
+                    env.d.exprs,
+                    recv,
+                    mut collected.out,
+                    mut collected.roots,
+                    false,
+                )
+            }
+        }
+    }
+    let (writes, scoped) = cfg_finalize_source_writes(env.d, move collected)
+    cfg_pass_index_core(g, env.d.exprs, writes, scoped, false, side_roots_from)
 }
 
 priv fn cfg_intrinsic_writes(g: blood.cfg.Cfg, uses: Vec<blood.cfg.UseSite>, row: blood.intrinsics.IntrinsicId, args: Vec<blood.cfg.Arg>, mut written: Set<blood.LocalId>) {
@@ -218,7 +423,14 @@ priv fn cfg_closures_writes(g: blood.cfg.Cfg, parent_locals: Set<blood.LocalId>,
     }
 }
 
-priv fn cfg_pass_index_core(g: blood.cfg.Cfg, exprs: Vec<std.meta.ExprNode>, writes: CfgSourceWrites, counted_law: bool) -> CfgPassIndex {
+priv fn cfg_pass_index_core(
+    g: blood.cfg.Cfg,
+    exprs: Vec<std.meta.ExprNode>,
+    writes: CfgSourceWrites,
+    scoped: Option<blood.PresLocalTable>,
+    counted_law: bool,
+    side_roots_from: u64,
+) -> CfgPassIndex {
     let out = CfgPassIndex {
         joins: Vec.filled(g.temps.rows.len(), Vec.new<(blood.cfg.BlockId, blood.cfg.TempId)>()),
         temp_blocks: Vec.filled(g.temps.rows.len(), g.entry),
@@ -226,7 +438,8 @@ priv fn cfg_pass_index_core(g: blood.cfg.Cfg, exprs: Vec<std.meta.ExprNode>, wri
         blocks: Vec.filled(g.ops.rows.len(), g.entry),
         predecessors: Vec.filled(g.blocks.rows.len(), Vec.new<blood.cfg.BlockId>()),
         fills: Vec.filled(g.places.rows.len(), Vec.new<blood.cfg.OpId>()),
-        written_locals: []
+        written_locals: [],
+        side_roots_from,
     }
     let initialized: Set<blood.LocalId> = []
     if writes.unknown {
@@ -234,6 +447,13 @@ priv fn cfg_pass_index_core(g: blood.cfg.Cfg, exprs: Vec<std.meta.ExprNode>, wri
     }
     for i in 0..g.header.param_count.to_u64() {
         if writes.params.contains(i.to_u32()) { let _ = out.written_locals.insert(blood.Ordinal.of(i)) }
+    }
+    if writes.slots.len() != 0 {
+        for i in 0..g.locals.rows.len() {
+            if g.locals.rows[i].pres_local is .Some(slot) && writes.slots.contains(slot) {
+                let _ = out.written_locals.insert(blood.Ordinal.of(i))
+            }
+        }
     }
     for bi in 0..g.blocks.rows.len() {
         for id in g.blocks.rows[bi].ops { out.blocks[blood.Ordinal.index(id)] = blood.Ordinal.of(bi) }
@@ -285,13 +505,25 @@ priv fn cfg_pass_index_core(g: blood.cfg.Cfg, exprs: Vec<std.meta.ExprNode>, wri
         }
     }
     let has_writes = exprs.len() != 0 && (writes.names.len() != 0 || writes.params.len() != 0)
+    let has_unscoped = exprs.len() != 0 && writes.unscoped_names.len() != 0
     for site in g.uses.rows {
-        if has_writes && blood.Ordinal.index(site.op) < g.spans.rows.len() && g.places.rows[blood.Ordinal.index(site.place)].root is blood.cfg.Root.Local { local } &&
-            !out.written_locals.contains(local) && g.op_span(site.op) is .Some(e) && cfg_source_reads_written(exprs, e, writes) {
-            let _ = out.written_locals.insert(local)
-        }
-        if site.how is blood.cfg.Use.Mut && g.places.rows[blood.Ordinal.index(site.place)].root is blood.cfg.Root.Local { local } {
-            let _ = out.written_locals.insert(local)
+        if g.places.rows[blood.Ordinal.index(site.place)].root is .Local { local } {
+            if !out.written_locals.contains(local)
+                && blood.Ordinal.index(site.op) < g.spans.rows.len()
+            {
+                let li = blood.Ordinal.index(local)
+                let has_slot = li < g.locals.rows.len() && g.locals.rows[li].pres_local is .Some(_)
+                let scope: WriteMatchScope = if has_slot { .UnscopedOnly } else { .AnyWrite }
+                let check = if has_slot { has_unscoped } else { has_writes }
+                if check && g.op_span(site.op) is .Some(e)
+                    && cfg_source_reads_written(exprs, e, writes, scoped, scope)
+                {
+                    let _ = out.written_locals.insert(local)
+                }
+            }
+            if site.how is .Mut {
+                let _ = out.written_locals.insert(local)
+            }
         }
     }
     for op in g.ops.rows {
@@ -313,21 +545,54 @@ priv fn cfg_pass_index_core(g: blood.cfg.Cfg, exprs: Vec<std.meta.ExprNode>, wri
 /// so every subexpression counts: missing one would let a later write go unseen. A use spanned
 /// with a `for` itself is its scaffold (the counter, the bound, the sequence), which reads only
 /// the loop's source: its body's reads carry their own spans.
-priv fn cfg_source_reads_written(exprs: Vec<std.meta.ExprNode>, origin: u32, writes: CfgSourceWrites) -> bool {
-    let start: Vec<u32> = if origin.to_u64() < exprs.len() && exprs[origin.to_u64()] is std.meta.ExprNode.For { each } {
+priv fn cfg_local_write_hit(
+    scoped: Option<blood.PresLocalTable>,
+    expr: u64,
+    name: str,
+    writes: CfgSourceWrites,
+    scope: WriteMatchScope,
+) -> bool {
+    if writes.unscoped_names.contains(name) { return true }
+    if scope is .UnscopedOnly { return false }
+    let resolved: Option<u32> = match scoped {
+        .Some(tbl) => tbl.expr_at(expr)
+        .None => .None
+    }
+    match resolved {
+        .Some(slot) => writes.slots.contains(slot)
+        .None => writes.names.contains(name)
+    }
+}
+
+priv fn cfg_source_reads_written(
+    exprs: Vec<std.meta.ExprNode>,
+    origin: u32,
+    writes: CfgSourceWrites,
+    scoped: Option<blood.PresLocalTable>,
+    scope: WriteMatchScope,
+) -> bool {
+    let start: Vec<u32> = if origin.to_u64() < exprs.len()
+        && exprs[origin.to_u64()] is .For { each }
+    {
         match each.source {
-            std.meta.ForSource.Range { start, end } => [start.id.to_u32(), end.id.to_u32()]
-            std.meta.ForSource.Seq { seq, .. } => [seq.id.to_u32()]
+            .Range { start, end } => [start.id.to_u32(), end.id.to_u32()]
+            .Seq { seq, .. } => [seq.id.to_u32()]
         }
-    } else { [origin] }
+    } else {
+        [origin]
+    }
     let pending: Vec<u32> = start
     let seen: Set<u32> = []
     while pending.len() != 0 {
         let e = pending.pop() ?? break
         if e.to_u64() >= exprs.len() || !seen.insert(e) { continue }
         match exprs[e.to_u64()] {
-            std.meta.ExprNode.Local { name } if writes.names.contains(name) => return true
-            std.meta.ExprNode.Param { index } if writes.params.contains(index) => return true
+            .Local { name } => if cfg_local_write_hit(scoped, e.to_u64(), name, writes, scope) {
+                return true
+            }
+            .Param { index } => if scope is .AnyWrite && writes.params.contains(index) {
+                return true
+            }
             node => {
                 let kids = blood.Walk.children(node)
                 pending.append_move(move kids)
